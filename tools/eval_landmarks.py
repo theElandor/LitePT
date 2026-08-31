@@ -120,14 +120,14 @@ def main():
         scan_path = os.path.join(dataset.data_root, rel_path)
 
         load_start = time.perf_counter()
-        coord, normal = dataset._load_mesh(scan_path)
+        coord, normal, curvature = dataset._load_mesh(scan_path)
         mesh_vertices = coord  # full-resolution, kept for --project-to-surface
         landmark_coord, landmark_class = dataset._load_landmarks(scan_path)
         io_time += time.perf_counter() - load_start
 
         # mirrors Teeth3DLandmarkDataset.get_data from here on
         proc_start = time.perf_counter()
-        sample_idx = dataset._sample_indices(coord)
+        sample_idx = dataset._sample_indices(coord, curvature=curvature)
         coord, normal = coord[sample_idx], normal[sample_idx]
         data_dict = dataset.transform(
             {

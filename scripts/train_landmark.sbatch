@@ -1,13 +1,13 @@
 #!/bin/bash
-#SBATCH --job-name=AutobondingV2_tooth_loss
+#SBATCH --job-name=Autobonding_v2_best_train_30k
 #SBATCH --nodes=1
 #SBATCH --ntasks-per-node=1
 #SBATCH --cpus-per-task=4
 #SBATCH --gres=gpu:1
 #SBATCH --account=grana_maxillo
 #SBATCH --partition=all_usr_prod
-#SBATCH --time=24:00:00
-#SBATCH --mem=30GB
+#SBATCH --time=12:00:00
+#SBATCH --mem=10GB
 #SBATCH --constraint="gpu_2080_11G|gpu_A40_45G|gpu_K80_12G|gpu_L40S_45G|gpu_RTX5000_16G|gpu_RTX6000_24G|gpu_RTX_A5000_24G"
 #SBATCH --output=logs/train_landmark_normals_%j.out
 #SBATCH --error=logs/train_landmark_normals_%j.err
@@ -19,6 +19,6 @@ source /homes/mlugli/LitePT/.venv/bin/activate
 export PYTHONPATH=./
 
 python -u tools/train.py \
-  --config-file /homes/mlugli/LitePT/configs/teeth3ds/landmark-litept-base-tooth-loss.py \
+  --config-file exp/landmark/small_backbone_search/configs/small_lc6_np16384_ep100_pr1_fa0.5_fg1_normals_nmscal.py \
   --num-gpus 1 \
-  --options epoch=500 save_path=exp/teeth3ds/landmark-litept-base-tooth-loss-400e
+  --options data.train.num_points=32768 data.val.num_points=32768 data.test.num_points=32768 save_path=exp/landmark/small_backbone_search/small_lc6_np32768_ep100_pr1_fa0.5_fg1_normals_nmscal

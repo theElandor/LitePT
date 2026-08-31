@@ -6,15 +6,27 @@ import json
 import os
 from pathlib import Path
 
-import fpsample
 import numpy as np
 import trimesh
 from scipy.spatial import cKDTree
 
 from datasets.builder import DATASETS
 from datasets.defaults import DefaultDataset
+from datasets.sampling import SAMPLING_METHODS, compute_curvature, sample_indices
 from datasets.teeth3ds import DEFAULT_LABEL_MAPPING
 from utils.logger import get_root_logger
+
+
+def _split_tokens(split):
+    """Normalize a dataset's `split` -- a whitespace-separated string (e.g.
+    "train val", for config files) or a list/tuple of split names (e.g.
+    ["train", "val"], convenient from --options since a bare comma needs no
+    shell quoting) -- into a list of individual split names. Mirrors
+    DefaultDataset.get_data_list's own str/Sequence handling.
+    """
+    if isinstance(split, str):
+        return split.split()
+    return list(split)
 
 
 SPLIT_FILE_MAPPING = {
@@ -53,14 +65,25 @@ class Teeth3DLandmarkDataset(DefaultDataset):
         num_points=8192,
         deterministic_fps=False,
         sampling="fps",
+        curvature_power=1.0,
+        curvature_uniform_mix=0.2,
         load_segment=False,
         debug=False,
     ):
-        assert sampling in ("fps", "random"), f"Invalid sampling '{sampling}'"
+        assert sampling in SAMPLING_METHODS, f"Invalid sampling '{sampling}'"
         self.fold = fold
         self.num_points = num_points
-        self.deterministic_fps = deterministic_fps or split != "train"
+        # deterministic (fixed) sampling is the val/test default; a split
+        # combination is treated as train-like (stochastic per-epoch
+        # sampling, matching plain split="train") as long as "train" is one
+        # of the splits it pulls in -- e.g. split="train val" to fold the
+        # held-out val fold into training still gets fresh samples each
+        # epoch, same as split="train" alone
+        self.deterministic_fps = deterministic_fps or "train" not in _split_tokens(split)
         self.sampling = sampling
+        # only used when sampling == "curvature" -- see datasets/sampling.py
+        self.curvature_power = curvature_power
+        self.curvature_uniform_mix = curvature_uniform_mix
         # when True, also loads the Teeth3DS segmentation mask (same __stem__.json
         # convention as IosDatasetTeeth3ds) and derives, for each landmark, the
         # tooth index of its nearest mesh vertex -- used for auxiliary tooth
@@ -128,7 +151,7 @@ class Teeth3DLandmarkDataset(DefaultDataset):
             raise FileNotFoundError(f"Fold directory not found: {self.fold}")
 
         split_files = []
-        for split in self.split.split():
+        for split in _split_tokens(self.split):
             if split not in SPLIT_FILE_MAPPING:
                 raise ValueError(
                     f"Invalid split '{split}'. Must be one of {list(SPLIT_FILE_MAPPING)}"
@@ -175,7 +198,14 @@ class Teeth3DLandmarkDataset(DefaultDataset):
     def _load_mesh(self, scan_path):
         try:
             mesh = trimesh.load_mesh(scan_path, force="mesh")
-            return mesh.vertices.astype(np.float32), mesh.vertex_normals.astype(np.float32)
+            coord = mesh.vertices.astype(np.float32)
+            normal = mesh.vertex_normals.astype(np.float32)
+            # computed here (not lazily in _sample_indices) so it reuses the
+            # mesh object already in memory instead of rebuilding one from
+            # raw vertices/faces -- only pay for it when actually sampling
+            # by curvature
+            curvature = compute_curvature(mesh) if self.sampling == "curvature" else None
+            return coord, normal, curvature
         except Exception:
             print(f"Couldn't load sample {scan_path}")
             raise
@@ -226,44 +256,22 @@ class Teeth3DLandmarkDataset(DefaultDataset):
         _, nearest_idx = tree.query(landmark_coord, k=1)
         return segment[nearest_idx].astype(np.int64)
 
-    def _sample_indices(self, coord):
-        num_points = int(self.num_points)
-        num_src = coord.shape[0]
-        # fallback / emergency
-        if num_points <= 0 or num_src == num_points:
-            return np.arange(num_src, dtype=np.int64)
-        if num_src < num_points:
-            if self.deterministic_fps:
-                extra = np.arange(num_points - num_src, dtype=np.int64) % num_src
-            else:
-                extra = np.random.choice(num_src, num_points - num_src, replace=True).astype(
-                    np.int64
-                )
-            return np.concatenate([np.arange(num_src, dtype=np.int64), extra])
-
-        if self.sampling == "random":
-            # uniform over mesh *vertices*, unlike FPS which is uniform over
-            # mesh *surface area* -- keeps whatever density the scanner's own
-            # triangulation puts near teeth vs. gum/base
-            rng = np.random.RandomState(0) if self.deterministic_fps else np.random
-            return np.asarray(
-                rng.choice(num_src, num_points, replace=False), dtype=np.int64
-            )
-
-        # returns indices of selected points; fpsample picks a random start
-        # index unless one is given, so pin it for deterministic val/test
-        points_np = np.ascontiguousarray(coord, dtype=np.float32)
-        start_idx = 0 if self.deterministic_fps else None
-        selected = fpsample.bucket_fps_kdline_sampling(
-            points_np, num_points, h=3, start_idx=start_idx
+    def _sample_indices(self, coord, curvature=None):
+        return sample_indices(
+            self.sampling,
+            coord,
+            int(self.num_points),
+            deterministic=self.deterministic_fps,
+            curvature=curvature,
+            power=self.curvature_power,
+            uniform_mix=self.curvature_uniform_mix,
         )
-        return np.asarray(selected, dtype=np.int64)
 
     def get_data(self, idx, testing=False):
         file_rel_path = self.data_list[idx % len(self.data_list)]
         scan_path = os.path.join(self.data_root, file_rel_path)
 
-        coord, normal = self._load_mesh(scan_path)
+        coord, normal, curvature = self._load_mesh(scan_path)
         landmark_coord, landmark_class = self._load_landmarks(scan_path)
 
         if self.load_segment:
@@ -275,7 +283,7 @@ class Teeth3DLandmarkDataset(DefaultDataset):
             )
             landmark_tooth = self._nearest_tooth(coord, segment, landmark_coord)
 
-        sample_idx = self._sample_indices(coord)
+        sample_idx = self._sample_indices(coord, curvature=curvature)
         coord = coord[sample_idx]
         normal = normal[sample_idx]
 

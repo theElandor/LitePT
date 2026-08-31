@@ -28,10 +28,17 @@ grid dimension:
                             one per class in CLASS_ORDER -- to plug in
                             thresholds already calibrated for a trained
                             model with tools/tune_nms_per_class.py
+    --sampling              override data.{train,val,test}.sampling
+                            ("fps"/"random"/"curvature", see
+                            datasets/sampling.py), fixed for the whole
+                            grid. Default: inherit the base config's own
+                            setting (normally "fps"). Not a grid dimension
+                            -- one method per invocation
 
 --epoch, --positive-radius, --focal-alpha, --focal-gamma,
---gaussian-sigma-ratio, --sweep-normals, --sweep-project-to-surface, and
---sweep-heat-gaussian *do* add a grid dimension:
+--gaussian-sigma-ratio, --curvature-power, --curvature-uniform-mix,
+--sweep-normals, --sweep-project-to-surface, and --sweep-heat-gaussian *do*
+add a grid dimension:
     --epoch                 total training epoch budget, one or more
                             values, crossed with the rest of the grid.
                             Must be divisible by the base config's
@@ -46,6 +53,12 @@ grid dimension:
     --gaussian-sigma-ratio  sigma as a fraction of positive_radius, one or
                             more values; only takes effect together with
                             --heat-gaussian / --sweep-heat-gaussian
+    --curvature-power       exponent applied to curvature before it becomes
+                            a sampling weight, one or more values; only
+                            takes effect together with --sampling curvature
+    --curvature-uniform-mix  fraction of sampling weight kept uniform, in
+                            [0, 1], one or more values; only takes effect
+                            together with --sampling curvature
     --sweep-normals         generate both with- and without-normals
                             variants, crossed with the rest of the grid
     --sweep-project-to-surface  generate both with- and without-
@@ -109,6 +122,9 @@ DEFAULT_POSITIVE_RADIUS = (2.0,)  # matches models/landmark.py's LandmarkDetecto
 DEFAULT_FOCAL_ALPHA = (0.25,)  # matches models/landmark.py's LandmarkDetector default
 DEFAULT_FOCAL_GAMMA = (2.0,)  # matches models/landmark.py's LandmarkDetector default
 DEFAULT_GAUSSIAN_SIGMA_RATIO = (1.0 / 3.0,)  # matches models/landmark.py's LandmarkDetector default
+SAMPLING_METHODS = ("fps", "random", "curvature")  # keep in sync with datasets/sampling.py
+DEFAULT_CURVATURE_POWER = (1.0,)  # matches datasets/sampling.py's curvature_indices default
+DEFAULT_CURVATURE_UNIFORM_MIX = (0.2,)  # matches datasets/sampling.py's curvature_indices default
 # class order data.names / model.class_names are built in (see
 # landmark-litept-small.py) -- a 6-value --nms-radius must follow it
 CLASS_ORDER = ("Mesial", "Distal", "InnerPoint", "OuterPoint", "FacialPoint", "Cusp")
@@ -157,7 +173,19 @@ def _transform_block(collect_keys, train_aug):
     return "[\n" + "\n".join(lines) + "\n]"
 
 
-def _data_override_block(tooth_loss, normals):
+def _sampling_kwargs_str(sampling, curvature_power, curvature_uniform_mix):
+    """Extra dict(...) kwargs for data.{train,val,test} to override the
+    sampling method -- empty string (no-op) unless --sampling is given.
+    """
+    if sampling is None:
+        return ""
+    kwargs = f", sampling={sampling!r}"
+    if sampling == "curvature":
+        kwargs += f", curvature_power={curvature_power}, curvature_uniform_mix={curvature_uniform_mix}"
+    return kwargs
+
+
+def _data_override_block(tooth_loss, normals, sampling_kwargs=""):
     """feat_keys/collect_keys/transform overrides for --tooth-loss / --normals.
 
     Both toggles change what Collect keeps per sample, and Collect's
@@ -169,6 +197,11 @@ def _data_override_block(tooth_loss, normals):
     Segmentation masks (for the tooth loss) are only available for the
     train/val folds -- the test fold never gets landmark_tooth or
     load_segment=True (see landmark-litept-base-tooth-loss.py).
+
+    sampling_kwargs (from _sampling_kwargs_str) is spliced into all three
+    splits' dict(...) calls here rather than as a second `data = dict(...)`
+    assignment -- a second one would just clobber this one at the Python
+    level before the config merger ever runs (see render_config).
     """
     feat_keys = ["coord", "normal"] if normals else ["coord"]
     train_val_keys = _collect_keys(with_tooth=tooth_loss)
@@ -192,9 +225,9 @@ def _data_override_block(tooth_loss, normals):
 
     lines += [
         "data = dict(",
-        f"    train=dict(num_points=num_points, fold=fold, load_segment={tooth_loss}, transform=_train_transform),",
-        f"    val=dict(num_points=num_points, fold=fold, load_segment={tooth_loss}, transform=_val_transform),",
-        f"    test=dict(num_points=num_points, fold=fold, load_segment=False, transform={test_transform}),",
+        f"    train=dict(num_points=num_points, fold=fold, load_segment={tooth_loss}, transform=_train_transform{sampling_kwargs}),",
+        f"    val=dict(num_points=num_points, fold=fold, load_segment={tooth_loss}, transform=_val_transform{sampling_kwargs}),",
+        f"    test=dict(num_points=num_points, fold=fold, load_segment=False, transform={test_transform}{sampling_kwargs}),",
         ")",
     ]
     return "\n".join(lines)
@@ -246,6 +279,9 @@ def render_config(
     tooth_loss,
     normals,
     project_to_surface,
+    sampling=None,
+    curvature_power=None,
+    curvature_uniform_mix=None,
     **fixed_model_params,
 ):
     # single value -> uniform across classes; 6 values -> one per class, in
@@ -293,14 +329,15 @@ def render_config(
         ")",
         "",
     ]
+    sampling_kwargs = _sampling_kwargs_str(sampling, curvature_power, curvature_uniform_mix)
     if tooth_loss or normals:
-        parts.append(_data_override_block(tooth_loss, normals))
+        parts.append(_data_override_block(tooth_loss, normals, sampling_kwargs))
     else:
         parts += [
             "data = dict(",
-            "    train=dict(num_points=num_points, fold=fold),",
-            "    val=dict(num_points=num_points, fold=fold),",
-            "    test=dict(num_points=num_points, fold=fold),",
+            f"    train=dict(num_points=num_points, fold=fold{sampling_kwargs}),",
+            f"    val=dict(num_points=num_points, fold=fold{sampling_kwargs}),",
+            f"    test=dict(num_points=num_points, fold=fold{sampling_kwargs}),",
             ")",
         ]
     if project_to_surface:
@@ -430,6 +467,34 @@ def parse_args():
         "--sweep-heat-gaussian is set -- a real grid dimension like "
         f"--lambda-coord (default {DEFAULT_GAUSSIAN_SIGMA_RATIO[0]:.3g})",
     )
+    parser.add_argument(
+        "--sampling",
+        choices=SAMPLING_METHODS,
+        default=None,
+        help="override data.{train,val,test}.sampling for every experiment in the "
+        "grid (default: inherit whatever the base config sets, normally 'fps'). "
+        "Not a grid dimension -- one method per invocation",
+    )
+    parser.add_argument(
+        "--curvature-power",
+        nargs="+",
+        type=float,
+        default=list(DEFAULT_CURVATURE_POWER),
+        help="curvature sampling only (needs --sampling curvature): exponent "
+        "applied to curvature before turning it into a sampling weight -- a "
+        "real grid dimension like --lambda-coord, crossed with the rest of "
+        f"the grid (default {DEFAULT_CURVATURE_POWER[0]:g}, see datasets/sampling.py)",
+    )
+    parser.add_argument(
+        "--curvature-uniform-mix",
+        nargs="+",
+        type=float,
+        default=list(DEFAULT_CURVATURE_UNIFORM_MIX),
+        help="curvature sampling only (needs --sampling curvature): fraction of "
+        "sampling weight kept uniform, in [0, 1] -- a real grid dimension like "
+        "--lambda-coord, crossed with the rest of the grid (default "
+        f"{DEFAULT_CURVATURE_UNIFORM_MIX[0]:g}, see datasets/sampling.py)",
+    )
     parser.add_argument("--fold", default=DEFAULT_FOLD)
     parser.add_argument(
         "--nms-radius",
@@ -533,6 +598,9 @@ def collect(grid_root):
                     "focal_gamma",
                     "heat_gaussian",
                     "gaussian_sigma_ratio",
+                    "sampling",
+                    "curvature_power",
+                    "curvature_uniform_mix",
                     "nms_radius",
                     "tooth_loss",
                     "normals",
@@ -631,6 +699,17 @@ def main():
     else:
         heat_gaussian_combos = [(False, DEFAULT_GAUSSIAN_SIGMA_RATIO[0])]
 
+    # (curvature_power, curvature_uniform_mix) pairs, not an independent
+    # product -- both are no-ops unless --sampling curvature is set, so
+    # sweeping them otherwise would just generate identical-behavior
+    # duplicate configs
+    if args.sampling == "curvature":
+        curvature_combos = [
+            (power, mix) for power in args.curvature_power for mix in args.curvature_uniform_mix
+        ]
+    else:
+        curvature_combos = [(DEFAULT_CURVATURE_POWER[0], DEFAULT_CURVATURE_UNIFORM_MIX[0])]
+
     manifest_rows = []
     for (
         size,
@@ -641,6 +720,7 @@ def main():
         focal_alpha,
         focal_gamma,
         (heat_gaussian, gaussian_sigma_ratio),
+        (curvature_power, curvature_uniform_mix),
         normals,
         project_to_surface,
     ) in product(
@@ -652,6 +732,7 @@ def main():
         args.focal_alpha,
         args.focal_gamma,
         heat_gaussian_combos,
+        curvature_combos,
         normals_values,
         project_values,
     ):
@@ -665,6 +746,10 @@ def main():
         )
         if heat_gaussian:
             exp_name += f"_gauss{gaussian_sigma_ratio:g}"
+        if args.sampling is not None:
+            exp_name += f"_{args.sampling}"
+            if args.sampling == "curvature":
+                exp_name += f"_cp{curvature_power:g}_cm{curvature_uniform_mix:g}"
         if args.tooth_loss:
             exp_name += "_tooth"
         if normals:
@@ -694,6 +779,9 @@ def main():
                 tooth_loss=args.tooth_loss,
                 normals=normals,
                 project_to_surface=project_to_surface,
+                sampling=args.sampling,
+                curvature_power=curvature_power,
+                curvature_uniform_mix=curvature_uniform_mix,
                 **FIXED_MODEL_PARAMS,
             )
         )
@@ -722,6 +810,9 @@ def main():
                 focal_gamma=focal_gamma,
                 heat_gaussian=heat_gaussian,
                 gaussian_sigma_ratio=gaussian_sigma_ratio,
+                sampling=args.sampling,
+                curvature_power=curvature_power,
+                curvature_uniform_mix=curvature_uniform_mix,
                 nms_radius=(
                     args.nms_radius[0] if len(args.nms_radius) == 1 else list(args.nms_radius)
                 ),
@@ -760,6 +851,7 @@ def main():
                 args.heat_gaussian and not args.sweep_heat_gaussian,
             ),
             ("sweep_heat_gaussian", args.sweep_heat_gaussian),
+            ("sampling=" + str(args.sampling), args.sampling is not None),
             ("nms_radius=" + str(list(args.nms_radius)), len(args.nms_radius) > 1),
         )
         if enabled
@@ -771,8 +863,9 @@ def main():
         f"x {len(args.num_points)} num_points x {len(args.epoch)} epoch x "
         f"{len(args.positive_radius)} positive_radius x {len(args.focal_alpha)} "
         f"focal_alpha x {len(args.focal_gamma)} focal_gamma x "
-        f"{len(heat_gaussian_combos)} heat_gaussian x {len(normals_values)} "
-        f"normals x {len(project_values)} project_to_surface)"
+        f"{len(heat_gaussian_combos)} heat_gaussian x {len(curvature_combos)} "
+        f"curvature x {len(normals_values)} normals x {len(project_values)} "
+        f"project_to_surface)"
         + (f", options: {', '.join(options)}" if options else "")
     )
     print(f"submit with: bash {submit_all}")
